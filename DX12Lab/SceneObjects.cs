@@ -22,6 +22,7 @@ public struct InstanceGpuData
 {
     public Matrix4x4 World;
     public Matrix4x4 WorldInvTranspose;
+    public Matrix4x4 PrevWorld;
 }
 
 public static class SceneGenerator

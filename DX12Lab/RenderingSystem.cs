@@ -23,6 +23,8 @@ public struct TerrainConstantBuffer
     public float Roughness;
     public float Metallic;
     public Vector2 Padding;
+    public Matrix4x4 WorldViewProjNoJitter;
+    public Matrix4x4 PrevWorldViewProj;
 }
 
 [StructLayout(LayoutKind.Sequential, Pack = 16)]
@@ -44,6 +46,8 @@ public struct GeometryConstantBuffer
     public float BumpStrength;
     public Vector2 DisplacementMapTexelSize;
     public float HeightMid;
+    public Matrix4x4 ViewProjNoJitter;
+    public Matrix4x4 PrevViewProj;
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -139,9 +143,15 @@ public class RenderingSystem : IDisposable
         float dy = -MathF.Sin(radPitch);
         float dz = MathF.Cos(radPitch) * MathF.Cos(radYaw);
 
+        Vector3 lightDir = Vector3.Normalize(new Vector3(dx, dy, dz));
+
+        Vector3 baseColor = new Vector3(1f, 0.95f, 0.85f);
+        if (AtmosphereObjectsEnabled)
+            baseColor *= SunTransmittanceNow(-lightDir);
+
         var sun = Lights[0];
-        sun.Direction = new Vector4(Vector3.Normalize(new Vector3(dx, dy, dz)), 0);
-        sun.Color = new Vector4(1f, 0.95f, 0.85f, SunIntensity);
+        sun.Direction = new Vector4(lightDir, 0);
+        sun.Color = new Vector4(baseColor, SunIntensity);
         Lights[0] = sun;
     }
 
@@ -271,6 +281,48 @@ public class RenderingSystem : IDisposable
     public int GBufferViewMode { get; set; } = 0;
     public bool WireframeEnabled { get; set; } = false;
 
+    private TemporalAA _taa;
+
+    public bool TaaEnabled { get; set; } = true;
+    public bool TaaReprojectionEnabled { get; set; } = true;
+    public bool TaaHistoryClampEnabled { get; set; } = true;
+    public bool ShowMotionVectors { get; set; } = false;
+    public bool TaaDemoAnimated { get; set; } = true;
+    public bool TaaDemoObjectEnabled { get; set; } = true;
+    public float TaaBlendFactor { get; set; } = 0.1f;
+
+    private const int TaaJitterSampleCount = 8;
+    private const float CameraCutDistance = 25f;
+    private const float CameraCutMinDot = 0.7f;
+    private const float DemoObjectScale = 10f;
+    private const float DemoObjectAmplitude = 30f;
+
+    private int _taaFrameIndex;
+    private Vector2 _jitterNdc;
+    private bool _taaWasEnabled;
+
+    private Matrix4x4 _prevViewProjNoJitter = Matrix4x4.Identity;
+    private bool _hasPrevViewProj;
+
+    private Vector3 _prevCameraPos;
+    private Vector3 _prevCameraForward;
+    private bool _hasPrevCamera;
+
+    private Vector3 _demoCenter = new Vector3(0f, 95f, -150f);
+    private float _demoTime;
+    private Matrix4x4 _demoPrevWorld = Matrix4x4.Identity;
+    private bool _demoHasPrev;
+    private int _instanceDrawCount;
+    private AtmosphereRenderer _atmosphere;
+    public bool AtmosphereSkyEnabled { get; set; } = true;
+    public bool AtmosphereObjectsEnabled { get; set; } = true;
+    public bool AtmosphereDirty { get; set; } = false;
+    public float RayleighScale { get; set; } = 1.0f;
+    public float MieScale { get; set; } = 1.0f;
+    public float AtmosphereMetersPerUnit { get; set; } = 32.0f;
+    public float AtmosphereMieG { get; set; } = 0.8f;
+    public float AtmosphereSunScale { get; set; } = 6.0f;
+
     public RenderingSystem(IntPtr hwnd, int width, int height)
     {
         _width = width;
@@ -349,6 +401,13 @@ public class RenderingSystem : IDisposable
         BuildOctree();
 
         _postProcess = new PostProcess(_device, _width, _height);
+
+        _taa = new TemporalAA(_device, _width, _height);
+        _taa.SetInputs(_postProcess.SceneColor, _gBuffer.RenderTargets[GBuffer.VelocityIndex]);
+
+        _atmosphere = new AtmosphereRenderer(_device, _width, _height);
+        _atmosphere.SetInputs(_postProcess.SceneColor,
+            _gBuffer.RenderTargets[0], _gBuffer.RenderTargets[GBuffer.VelocityIndex]);
     }
 
     private void CreateRenderTargetViews()
@@ -910,7 +969,7 @@ public class RenderingSystem : IDisposable
         }
     }
 
-    private void CreateInstancePass()
+        private void CreateInstancePass()
     {
         var rootParams = new RootParameter1[]
         {
@@ -972,7 +1031,9 @@ public class RenderingSystem : IDisposable
 
         _cubeMesh = CubeMesh.Create(_device);
 
-        int cbSize = (Marshal.SizeOf<Matrix4x4>() + 255) & ~255;
+        // В константном буфере три матрицы (ViewProj, ViewProjNoJitter, PrevViewProj) = 192 байта,
+        // они помещаются в те же 256 байт.
+        int cbSize = (Marshal.SizeOf<Matrix4x4>() * 3 + 255) & ~255;
         _instanceViewProjCb = _device.CreateCommittedResource(
             new HeapProperties(HeapType.Upload), HeapFlags.None,
             ResourceDescription.Buffer((ulong)cbSize), ResourceStates.GenericRead);
@@ -983,10 +1044,12 @@ public class RenderingSystem : IDisposable
             _instanceViewProjCbData = (Matrix4x4*)ptr;
         }
 
+        // +1 элемент: в конце буфера лежит демо-объект TAA.
+        int instanceCapacity = MaxInstances + 1;
         int strideBytes = Marshal.SizeOf<InstanceGpuData>();
         _instanceDataBuffer = _device.CreateCommittedResource(
             new HeapProperties(HeapType.Upload), HeapFlags.None,
-            ResourceDescription.Buffer((ulong)(strideBytes * MaxInstances)),
+            ResourceDescription.Buffer((ulong)(strideBytes * instanceCapacity)),
             ResourceStates.GenericRead);
         unsafe
         {
@@ -1018,7 +1081,7 @@ public class RenderingSystem : IDisposable
                 Buffer = new BufferShaderResourceView
                 {
                     FirstElement = 0,
-                    NumElements = (uint)MaxInstances,
+                    NumElements = (uint)instanceCapacity,
                     StructureByteStride = (uint)strideBytes,
                 }
             }, handle);
@@ -1173,6 +1236,150 @@ public class RenderingSystem : IDisposable
             Color = new Vector4(1f, 0.85f, 0.6f, 2f),
         });
     }
+    
+    private Vector3 CurrentSigmaR() => AtmosphereModel.SigmaRayleigh * RayleighScale;
+
+    private float CurrentSigmaM()
+        => (AtmosphereDirty ? AtmosphereModel.MieDirty : AtmosphereModel.MieClean) * MieScale;
+
+    // Direction TO the sun: opposite to the direction of the light (as in lighting_pass.hlsl).
+    private Vector3 DirectionToSun()
+    {
+        if (Lights.Count == 0) return Vector3.UnitY;
+        var d = Lights[0].Direction;
+        return Vector3.Normalize(-new Vector3(d.X, d.Y, d.Z));
+    }
+
+    private Vector3 SunTransmittanceNow(Vector3 toSun)
+        => AtmosphereModel.SunTransmittance(toSun.Y, CurrentSigmaR(), CurrentSigmaM());
+
+    private void AtmospherePass()
+    {
+        // In the G-buffer debug views the final colors must stay untouched.
+        if (GBufferViewMode != 0) return;
+        if (!AtmosphereSkyEnabled && !AtmosphereObjectsEnabled) return;
+        if (Lights.Count == 0) return;
+
+        Vector3 toSun = DirectionToSun();
+        Vector3 sunColor = new Vector3(1f, 0.95f, 0.85f) * (SunIntensity * AtmosphereSunScale);
+        Vector3 sunRadiance = sunColor * SunTransmittanceNow(toSun);
+
+        var view = Matrix4x4.CreateLookAt(CameraPos, CameraTarget, Vector3.UnitY);
+        var proj = Matrix4x4.CreatePerspectiveFieldOfView(
+            MathF.PI / 4f, (float)_width / _height, 0.1f, 1500f);
+        Matrix4x4.Invert(view * proj, out var invViewProj);
+
+        var constants = new AtmosphereConstants
+        {
+            CameraPos = CameraPos,
+            MetersPerUnit = AtmosphereMetersPerUnit,
+            SunDir = toSun,
+            MieG = AtmosphereMieG,
+            SunRadiance = sunRadiance,
+            SkyEnabled = AtmosphereSkyEnabled ? 1 : 0,
+            SigmaR = CurrentSigmaR(),
+            SigmaM = CurrentSigmaM(),
+            SZenithR = AtmosphereModel.SZenithRayleigh,
+            SZenithM = AtmosphereModel.SZenithMie,
+            ObjectsEnabled = AtmosphereObjectsEnabled ? 1 : 0,
+            InvViewProj = Matrix4x4.Transpose(invViewProj),
+        };
+
+        _atmosphere.Render(_commandList, constants);
+    }
+
+    public void ResetTaaHistory() => _taa?.Reset();
+
+    public void PlaceDemoObject(Vector3 center)
+    {
+        _demoCenter = center;
+        _demoHasPrev = false;
+    }
+
+    private Matrix4x4 GetDemoObjectWorld()
+    {
+        float x = MathF.Sin(_demoTime * 0.9f) * DemoObjectAmplitude;
+        float angle = _demoTime * 0.7f;
+        var pos = _demoCenter + new Vector3(x, 0f, 0f);
+
+        return Matrix4x4.CreateScale(DemoObjectScale)
+             * Matrix4x4.CreateFromYawPitchRoll(angle, angle * 0.5f, 0f)
+             * Matrix4x4.CreateTranslation(pos);
+    }
+
+    private static float Halton(int index, int radix)
+    {
+        float f = 1f;
+        float result = 0f;
+        while (index > 0)
+        {
+            f /= radix;
+            result += f * (index % radix);
+            index /= radix;
+        }
+        return result;
+    }
+
+    // Jitter в NDC для текущего кадра: Halton(2,3), центрирован в [-0.5, 0.5) пикселя.
+    private void UpdateJitter()
+    {
+        if (!TaaEnabled)
+        {
+            _jitterNdc = Vector2.Zero;
+            return;
+        }
+
+        int index = (_taaFrameIndex % TaaJitterSampleCount) + 1;
+        float jx = Halton(index, 2) - 0.5f;
+        float jy = Halton(index, 3) - 0.5f;
+
+        _jitterNdc = new Vector2(2f * jx / _width, 2f * jy / _height);
+        _taaFrameIndex++;
+    }
+
+    // System.Numerics - правосторонняя система (clip.w = -z), поэтому знак минус:
+    // тогда clip.xy += jitter * clip.w.
+    private Matrix4x4 ApplyJitter(Matrix4x4 proj)
+    {
+        proj.M31 -= _jitterNdc.X;
+        proj.M32 -= _jitterNdc.Y;
+        return proj;
+    }
+
+    // Резкий скачок камеры: история больше не соответствует кадру.
+    private void DetectCameraCut()
+    {
+        Vector3 forward = Vector3.Normalize(CameraTarget - CameraPos);
+
+        if (_hasPrevCamera)
+        {
+            bool moved = Vector3.Distance(CameraPos, _prevCameraPos) > CameraCutDistance;
+            bool rotated = Vector3.Dot(forward, _prevCameraForward) < CameraCutMinDot;
+            if (moved || rotated)
+                _taa?.Reset();
+        }
+
+        _prevCameraPos = CameraPos;
+        _prevCameraForward = forward;
+        _hasPrevCamera = true;
+    }
+
+    private void TaaPass()
+    {
+        if (TaaEnabled && !_taaWasEnabled)
+            _taa.Reset();
+        _taaWasEnabled = TaaEnabled;
+
+        if (TaaEnabled)
+            _taa.Resolve(_commandList, TaaBlendFactor, TaaHistoryClampEnabled, TaaReprojectionEnabled);
+
+        if (ShowMotionVectors)
+        {
+            _postProcess.BeginScene(_commandList);
+            _taa.DrawVelocityView(_commandList, _postProcess.SceneColorRtv);
+            _postProcess.EndScene(_commandList);
+        }
+    }
 
     public void Render(double deltaTime)
     {
@@ -1180,6 +1387,11 @@ public class RenderingSystem : IDisposable
         {
             _commandAllocators[_frameIndex].Reset();
             _commandList.Reset(_commandAllocators[_frameIndex], _geometryPso);
+
+            if (TaaDemoAnimated)
+                _demoTime += (float)deltaTime;
+
+            UpdateSunLight();
 
             GeometryPass();
             ShadowPass();
@@ -1189,6 +1401,8 @@ public class RenderingSystem : IDisposable
                 _particles.Update(_commandList, (float)deltaTime, _particleEmitterPos, _totalTime);
 
             LightingPass();
+            AtmospherePass();
+            TaaPass();
             PostProcessPass();
             _commandList.Close();
 
@@ -1224,7 +1438,10 @@ public class RenderingSystem : IDisposable
 
     private void GeometryPass()
     {
-        for (int i = 0; i < GBuffer.Count; i++)
+        DetectCameraCut();
+        UpdateJitter();
+
+        for (int i = 0; i < GBuffer.TargetCount; i++)
             _commandList.ResourceBarrier(new ResourceBarrier(
                 new ResourceTransitionBarrier(_gBuffer.RenderTargets[i],
                     ResourceStates.PixelShaderResource,
@@ -1232,18 +1449,20 @@ public class RenderingSystem : IDisposable
 
         var rtvHandle = _gBuffer.RtvHeap.GetCPUDescriptorHandleForHeapStart();
         var clearColor = new Color4(0, 0, 0, 1);
-        for (int i = 0; i < GBuffer.Count; i++)
+        var velocityClearColor = new Color4(0, 0, 0, 0);
+        for (int i = 0; i < GBuffer.TargetCount; i++)
         {
-            _commandList.ClearRenderTargetView(rtvHandle, clearColor);
+            _commandList.ClearRenderTargetView(rtvHandle,
+                i == GBuffer.VelocityIndex ? velocityClearColor : clearColor);
             rtvHandle.Ptr += _gBuffer.RtvDescriptorSize;
         }
 
         var dsvHandle = _dsvHeap.GetCPUDescriptorHandleForHeapStart();
         _commandList.ClearDepthStencilView(dsvHandle, ClearFlags.Depth, 1.0f, 0);
 
-        var rtvHandles = new CpuDescriptorHandle[GBuffer.Count];
+        var rtvHandles = new CpuDescriptorHandle[GBuffer.TargetCount];
         var startRtv = _gBuffer.RtvHeap.GetCPUDescriptorHandleForHeapStart();
-        for (int i = 0; i < GBuffer.Count; i++)
+        for (int i = 0; i < GBuffer.TargetCount; i++)
         {
             rtvHandles[i] = startRtv;
             rtvHandles[i].Ptr += (uint)i * _gBuffer.RtvDescriptorSize;
@@ -1253,13 +1472,17 @@ public class RenderingSystem : IDisposable
         _commandList.RSSetScissorRect(new Vortice.RawRect(0, 0, _width, _height));
 
         var view = Matrix4x4.CreateLookAt(CameraPos, CameraTarget, Vector3.UnitY);
-        var proj = Matrix4x4.CreatePerspectiveFieldOfView(
+        var projNoJitter = Matrix4x4.CreatePerspectiveFieldOfView(
             MathF.PI / 4f, (float)_width / _height, 0.1f, 1500f);
-        var viewProj = view * proj;
+        var proj = ApplyJitter(projNoJitter);
+
+        var viewProjNoJitter = view * projNoJitter;   // для отсечения и motion vectors
+        var viewProj = view * proj;                   // для растеризации (с jitter)
+        var prevViewProj = _hasPrevViewProj ? _prevViewProjNoJitter : viewProjNoJitter;
 
         if (!FreezeFrustum || _frozenFrustum == null)
         {
-            _activeFrustum = Frustum.FromViewProjection(viewProj);
+            _activeFrustum = Frustum.FromViewProjection(viewProjNoJitter);
             if (FreezeFrustum)
                 _frozenFrustum = _activeFrustum;
         }
@@ -1281,6 +1504,8 @@ public class RenderingSystem : IDisposable
                 _terrainCbData->ColorMode = ColorCodeLods ? 1.0f : 0.0f;
                 _terrainCbData->Roughness = 0.85f;
                 _terrainCbData->Metallic = 0.0f;
+                _terrainCbData->WorldViewProjNoJitter = Matrix4x4.Transpose(world * viewProjNoJitter);
+                _terrainCbData->PrevWorldViewProj = Matrix4x4.Transpose(world * prevViewProj);
             }
 
             var cbvHandle = _terrainDescHeap.GetGPUDescriptorHandleForHeapStart();
@@ -1337,6 +1562,8 @@ public class RenderingSystem : IDisposable
                 _geometryCbData->TessMax = TessMax;
                 _geometryCbData->TessNearDist = TessNearDist;
                 _geometryCbData->TessFarDist = TessFarDist;
+                _geometryCbData->ViewProjNoJitter = Matrix4x4.Transpose(viewProjNoJitter);
+                _geometryCbData->PrevViewProj = Matrix4x4.Transpose(prevViewProj);
             }
 
             _commandList.SetDescriptorHeaps(_geometryDescHeap);
@@ -1407,64 +1634,98 @@ public class RenderingSystem : IDisposable
             }
         }
 
-        if (CubesEnabled)
-        {
-            DrawSceneObjects(viewProj);
-        }
+        // Кубы (если включены) и демо-объект TAA рисуются одним инстансным проходом.
+        DrawSceneObjects(viewProj, viewProjNoJitter, prevViewProj);
 
-        for (int i = 0; i < GBuffer.Count; i++)
+        for (int i = 0; i < GBuffer.TargetCount; i++)
             _commandList.ResourceBarrier(new ResourceBarrier(
                 new ResourceTransitionBarrier(_gBuffer.RenderTargets[i],
                     ResourceStates.RenderTarget,
                     ResourceStates.PixelShaderResource)));
+
+        _prevViewProjNoJitter = viewProjNoJitter;
+        _hasPrevViewProj = true;
     }
 
-    private void DrawSceneObjects(Matrix4x4 viewProj)
+        private void DrawSceneObjects(Matrix4x4 viewProj, Matrix4x4 viewProjNoJitter, Matrix4x4 prevViewProj)
     {
-        if (_sceneObjects.Count == 0) return;
+        _instanceDrawCount = 0;
+        VisibleInstanceCount = 0;
 
-        var frustum = Frustum.FromViewProjection(viewProj);
+        bool drawCubes = CubesEnabled && _sceneObjects.Count > 0;
+        bool drawDemo = TaaDemoObjectEnabled;
+        if (!drawCubes && !drawDemo)
+            return;
 
-        _cullResults.Clear();
-        if (!FrustumCullingEnabled)
+        int cubeCount = 0;
+        if (drawCubes)
         {
-            for (int i = 0; i < _sceneObjects.Count; i++)
-                _cullResults.Add(i);
-        }
-        else if (OctreeAccelerationEnabled)
-        {
-            _octree.Query(frustum, _cullResults);
-        }
-        else
-        {
-            for (int i = 0; i < _sceneObjects.Count; i++)
-                if (frustum.Intersects(_sceneObjects[i].WorldBounds))
+            var frustum = Frustum.FromViewProjection(viewProjNoJitter);
+
+            _cullResults.Clear();
+            if (!FrustumCullingEnabled)
+            {
+                for (int i = 0; i < _sceneObjects.Count; i++)
                     _cullResults.Add(i);
+            }
+            else if (OctreeAccelerationEnabled)
+            {
+                _octree.Query(frustum, _cullResults);
+            }
+            else
+            {
+                for (int i = 0; i < _sceneObjects.Count; i++)
+                    if (frustum.Intersects(_sceneObjects[i].WorldBounds))
+                        _cullResults.Add(i);
+            }
+
+            cubeCount = Math.Min(_cullResults.Count, MaxInstances);
+            VisibleInstanceCount = cubeCount;
         }
 
-        VisibleInstanceCount = _cullResults.Count;
-        if (VisibleInstanceCount == 0)
+        if (cubeCount == 0 && !drawDemo)
             return;
 
         unsafe
         {
-            *_instanceViewProjCbData = Matrix4x4.Transpose(viewProj);
+            _instanceViewProjCbData[0] = Matrix4x4.Transpose(viewProj);
+            _instanceViewProjCbData[1] = Matrix4x4.Transpose(viewProjNoJitter);
+            _instanceViewProjCbData[2] = Matrix4x4.Transpose(prevViewProj);
 
-            int count = Math.Min(VisibleInstanceCount, MaxInstances);
-            for (int i = 0; i < count; i++)
+            for (int i = 0; i < cubeCount; i++)
             {
                 var obj = _sceneObjects[_cullResults[i]];
                 var world = obj.World;
                 Matrix4x4.Invert(world, out var worldInv);
 
+                // Кубы статичны: прошлая мировая матрица равна текущей.
                 _instanceDataPtr[i] = new InstanceGpuData
                 {
                     World = world,
                     WorldInvTranspose = Matrix4x4.Transpose(worldInv),
+                    PrevWorld = world,
                 };
             }
-            VisibleInstanceCount = count;
+
+            if (drawDemo)
+            {
+                var demoWorld = GetDemoObjectWorld();
+                var demoPrev = _demoHasPrev ? _demoPrevWorld : demoWorld;
+                Matrix4x4.Invert(demoWorld, out var demoInv);
+
+                _instanceDataPtr[cubeCount] = new InstanceGpuData
+                {
+                    World = demoWorld,
+                    WorldInvTranspose = Matrix4x4.Transpose(demoInv),
+                    PrevWorld = demoPrev,
+                };
+
+                _demoPrevWorld = demoWorld;
+                _demoHasPrev = true;
+            }
         }
+
+        _instanceDrawCount = cubeCount + (drawDemo ? 1 : 0);
 
         _commandList.SetPipelineState(_instancePso);
         _commandList.SetGraphicsRootSignature(_instanceRootSig);
@@ -1484,10 +1745,10 @@ public class RenderingSystem : IDisposable
         _commandList.IASetVertexBuffers(0, _cubeMesh.VertexBufferView);
         _commandList.IASetIndexBuffer(_cubeMesh.IndexBufferView);
         _commandList.DrawIndexedInstanced(
-            (uint)_cubeMesh.IndexCount, (uint)VisibleInstanceCount, 0, 0, 0);
+            (uint)_cubeMesh.IndexCount, (uint)_instanceDrawCount, 0, 0, 0);
     }
 
-    private void ShadowPass()
+        private void ShadowPass()
     {
         if (Lights.Count == 0) return;
 
@@ -1546,7 +1807,7 @@ public class RenderingSystem : IDisposable
                 }
             }
 
-            if (CubesEnabled && VisibleInstanceCount > 0)
+            if (_instanceDrawCount > 0)
             {
                 _commandList.SetPipelineState(_shadowInstancedPso);
                 _commandList.SetGraphicsRootSignature(_shadowInstancedRootSig);
@@ -1557,7 +1818,7 @@ public class RenderingSystem : IDisposable
 
                 _commandList.IASetVertexBuffers(0, _cubeMesh.VertexBufferView);
                 _commandList.IASetIndexBuffer(_cubeMesh.IndexBufferView);
-                _commandList.DrawIndexedInstanced((uint)_cubeMesh.IndexCount, (uint)VisibleInstanceCount, 0, 0, 0);
+                _commandList.DrawIndexedInstanced((uint)_cubeMesh.IndexCount, (uint)_instanceDrawCount, 0, 0, 0);
             }
         }
 
@@ -1566,7 +1827,7 @@ public class RenderingSystem : IDisposable
                 ResourceStates.DepthWrite, ResourceStates.PixelShaderResource)));
     }
 
-    private void LightingPass()
+        private void LightingPass()
     {
         var rtvHandle = _postProcess.SceneColorRtv;
 
@@ -1620,8 +1881,8 @@ public class RenderingSystem : IDisposable
         if (ParticlesEnabled)
         {
             var particleView = Matrix4x4.CreateLookAt(CameraPos, CameraTarget, Vector3.UnitY);
-            var particleProj = Matrix4x4.CreatePerspectiveFieldOfView(
-                MathF.PI / 4f, (float)_width / _height, 0.01f, 500f);
+            var particleProj = ApplyJitter(Matrix4x4.CreatePerspectiveFieldOfView(
+                MathF.PI / 4f, (float)_width / _height, 0.01f, 500f));
             var particleViewProj = particleView * particleProj;
 
             _particles.Render(_commandList, particleViewProj, CameraPos, CameraTarget);
@@ -1629,7 +1890,6 @@ public class RenderingSystem : IDisposable
 
         _postProcess.EndScene(_commandList);
     }
-
     private void PostProcessPass()
     {
         var rtvHandle = _rtvHeap.GetCPUDescriptorHandleForHeapStart();
@@ -1685,6 +1945,14 @@ public class RenderingSystem : IDisposable
 
         _postProcess.Resize(_width, _height);
 
+        _taa.Resize(_width, _height);
+        _taa.SetInputs(_postProcess.SceneColor, _gBuffer.RenderTargets[GBuffer.VelocityIndex]);
+        _hasPrevViewProj = false;
+
+        _atmosphere.Resize(_width, _height);
+        _atmosphere.SetInputs(_postProcess.SceneColor,
+            _gBuffer.RenderTargets[0], _gBuffer.RenderTargets[GBuffer.VelocityIndex]);
+
         for (int i = 0; i < FrameCount; i++)
             _fenceValues[i] = _fenceValues[_frameIndex];
     }
@@ -1709,6 +1977,8 @@ public class RenderingSystem : IDisposable
         _terrainDiffuseTex?.Dispose();
         _terrainNormalTex?.Dispose();
         _particles?.Dispose();
+        _atmosphere?.Dispose();
+        _taa?.Dispose();
         _postProcess?.Dispose();
         _model?.Dispose();
         _globalDisplacementTex?.Dispose();

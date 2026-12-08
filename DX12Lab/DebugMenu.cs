@@ -35,7 +35,7 @@ public class DebugMenu
     private const int CollapsedHeight = 44;
 
     private const int Margin = 12;
-    private const int PanelWidth = 240;
+    private const int PanelWidth = 480;
 
     private readonly IntPtr _mainHwnd;
     private readonly RenderingSystem _renderer;
@@ -175,6 +175,21 @@ public class DebugMenu
         AddCheckbox("Cubes", x, ref y, width,
             _renderer.CubesEnabled, v => _renderer.CubesEnabled = v);
 
+        AddCheckbox("TAA", x, ref y, width,
+            _renderer.TaaEnabled, v => _renderer.TaaEnabled = v);
+
+        AddCheckbox("TAA Reprojection", x, ref y, width,
+            _renderer.TaaReprojectionEnabled, v => _renderer.TaaReprojectionEnabled = v);
+
+        AddCheckbox("TAA History Clamp", x, ref y, width,
+            _renderer.TaaHistoryClampEnabled, v => _renderer.TaaHistoryClampEnabled = v);
+
+        AddCheckbox("Motion Vectors View", x, ref y, width,
+            _renderer.ShowMotionVectors, v => _renderer.ShowMotionVectors = v);
+
+        AddCheckbox("Animate Demo Object", x, ref y, width,
+            _renderer.TaaDemoAnimated, v => _renderer.TaaDemoAnimated = v);
+
         y += 10;
 
         AddSlider("LOD Distance Scale", x, ref y, width,
@@ -199,7 +214,51 @@ public class DebugMenu
             pos => $"G-Buffer View: {gbufferModes[Math.Clamp(pos, 0, gbufferModes.Length - 1)]}");
 
         y += 6;
-        _expandedHeight = y;
+
+        const int x2 = 252;
+        int y2 = 10;
+
+        IntPtr atmosphereHeader = CreateLabel("Atmosphere (Lab 3)", x2, y2, width);
+        _collapsibleHandles.Add(atmosphereHeader);
+        y2 += 24;
+
+        AddCheckbox("Atmosphere (Sky)", x2, ref y2, width,
+            _renderer.AtmosphereSkyEnabled, v => _renderer.AtmosphereSkyEnabled = v);
+
+        AddCheckbox("Atmosphere on Objects", x2, ref y2, width,
+            _renderer.AtmosphereObjectsEnabled, v => _renderer.AtmosphereObjectsEnabled = v);
+
+        AddCheckbox("Dirty Atmosphere", x2, ref y2, width,
+            _renderer.AtmosphereDirty, v => _renderer.AtmosphereDirty = v);
+
+        AddCheckbox("Tone Mapping (ACES)", x2, ref y2, width,
+            _renderer.ToneMappingEnabled, v => _renderer.ToneMappingEnabled = v);
+
+        y2 += 10;
+
+        AddSlider("Sun Yaw", x2, ref y2, width,
+            0, 360, (int)Math.Round(_renderer.SunYaw),
+            pos => _renderer.SunYaw = pos,
+            pos => $"Sun Yaw: {pos} deg");
+
+        AddSlider("Sun Elevation", x2, ref y2, width,
+            0, 105, (int)Math.Round(_renderer.SunPitch) + 15,
+            pos => _renderer.SunPitch = pos - 15,
+            pos => $"Sun Elevation: {pos - 15} deg");
+
+        AddSlider("Rayleigh", x2, ref y2, width,
+            0, 300, (int)Math.Round(_renderer.RayleighScale * 100f),
+            pos => _renderer.RayleighScale = pos / 100f,
+            pos => $"Rayleigh strength: x{pos / 100f:0.00}");
+
+        AddSlider("Mie", x2, ref y2, width,
+            0, 400, (int)Math.Round(_renderer.MieScale * 100f),
+            pos => _renderer.MieScale = pos / 100f,
+            pos => $"Mie strength: x{pos / 100f:0.00}");
+
+        y2 += 6;
+
+        _expandedHeight = Math.Max(y, y2);
         ResizePanel(_expandedHeight);
     }
 

@@ -172,6 +172,7 @@ public class PostProcess : IDisposable
     }
 
     public CpuDescriptorHandle SceneColorRtv => _rtvHeap.GetCPUDescriptorHandleForHeapStart();
+    public ID3D12Resource SceneColor => _sceneColor;
 
     public void BeginScene(ID3D12GraphicsCommandList cmd)
     {

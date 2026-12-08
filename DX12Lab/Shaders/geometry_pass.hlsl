@@ -16,6 +16,8 @@ cbuffer ConstantBuffer : register(b0)
     float BumpStrength;
     float2 DisplacementMapTexelSize;
     float HeightMid;
+    float4x4 ViewProjNoJitter;   // без jitter, применяется к мировой позиции
+    float4x4 PrevViewProj;       // прошлый кадр, без jitter
 };
 
 Texture2D gDiffuseMap : register(t0);
@@ -96,6 +98,8 @@ struct DS_OUT
     float3 PosWorld : POSITION;
     float3 Normal : NORMAL;
     float2 TexCoord : TEXCOORD;
+    float4 CurClip : TEXCOORD1;
+    float4 PrevClip : TEXCOORD2;
 };
 
 [domain("tri")]
@@ -127,6 +131,10 @@ DS_OUT DSMain(
     dout.Normal = normal;
     dout.TexCoord = texCoord;
 
+    // pos уже в мировых координатах. Объект статичен, поэтому прошлая мировая позиция та же.
+    dout.CurClip = mul(float4(pos, 1.0f), ViewProjNoJitter);
+    dout.PrevClip = mul(float4(pos, 1.0f), PrevViewProj);
+
     return dout;
 }
 
@@ -135,7 +143,21 @@ struct PSOutput
     float4 Position : SV_TARGET0;
     float4 Normal : SV_TARGET1;
     float4 Albedo : SV_TARGET2;
+    float4 Velocity : SV_TARGET3;
 };
+
+// velocity = prevUV - currUV (jitter сюда не входит), z = view-space глубина, w = 1 (есть геометрия).
+float4 CalcVelocity(float4 curClip, float4 prevClip)
+{
+    float2 velocity = float2(0.0f, 0.0f);
+    if (curClip.w > 1e-4f && prevClip.w > 1e-4f)
+    {
+        float2 curNdc = curClip.xy / curClip.w;
+        float2 prevNdc = prevClip.xy / prevClip.w;
+        velocity = (prevNdc - curNdc) * float2(0.5f, -0.5f);
+    }
+    return float4(velocity, curClip.w, 1.0f);
+}
 
 PSOutput PSMain(DS_OUT pin)
 {
@@ -170,5 +192,6 @@ PSOutput PSMain(DS_OUT pin)
     output.Position = float4(pin.PosWorld, 1.0f);
     output.Normal = float4(perturbedN, Metallic);
     output.Albedo = float4(gDiffuseMap.Sample(gSampler, pin.TexCoord).rgb, Roughness);
+    output.Velocity = CalcVelocity(pin.CurClip, pin.PrevClip);
     return output;
 }

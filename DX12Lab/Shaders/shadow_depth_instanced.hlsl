@@ -7,6 +7,7 @@ struct InstanceData
 {
     row_major float4x4 World;
     row_major float4x4 WorldInvTranspose;
+    row_major float4x4 PrevWorld;
 };
 StructuredBuffer<InstanceData> gInstances : register(t0);
 
